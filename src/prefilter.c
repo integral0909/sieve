@@ -292,6 +292,13 @@ sv_prefilter *sv_prefilter_new(const sv_litset *s) {
     }
     if (nfirst <= 3 && (minlen == 1 || nfirst <= 2)) {
         int k = 0;
+        /* Scanning for very common bytes costs more than it saves. */
+        for (i = 0; i < 256; i++) {
+            if (firsts[i] && byte_rank((uint8_t)i) > 200 && minlen == 1) {
+                free(p);
+                return NULL;
+            }
+        }
         for (i = 0; i < 256; i++)
             if (firsts[i])
                 p->b[k++] = (uint8_t)i;

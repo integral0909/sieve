@@ -13,6 +13,9 @@ void sieve_free(sieve_regex *re) {
     sv_prog_free(re->prog);
     sv_prog_free(re->rprog);
     sv_onepass_free(re->onepass);
+    sv_prefilter_free(re->pre);
+    sv_prefilter_free(re->required);
+    free(re->literal);
     sv_ast_free(re->ast);
     if (re->names) {
         for (i = 0; i <= re->ngroups; i++)
@@ -21,6 +24,48 @@ void sieve_free(sieve_regex *re) {
     }
     free(re->pattern);
     free(re);
+}
+
+static int has_groups_or_looks(const sv_ast *a) {
+    size_t i;
+    if (a->kind == SV_AST_GROUP || a->kind == SV_AST_LOOK)
+        return 1;
+    for (i = 0; i < a->nsubs; i++)
+        if (has_groups_or_looks(a->subs[i]))
+            return 1;
+    return 0;
+}
+
+/* Build the prefix prefilter, the required-literal prefilter and the pure
+ * literal fast path. Returns -1 on allocation failure. */
+static int setup_literals(sieve_regex *re) {
+    sv_litset pre, req;
+    if (sv_lit_prefixes(re->ast, &pre))
+        return -1;
+    if (!pre.infinite && pre.n > 0) {
+        if (pre.exact && pre.n == 1 && !has_groups_or_looks(re->ast)) {
+            re->literal = (uint8_t *)malloc(pre.lits[0].len);
+            if (!re->literal) {
+                sv_litset_free(&pre);
+                return -1;
+            }
+            memcpy(re->literal, pre.lits[0].bytes, pre.lits[0].len);
+            re->literal_len = pre.lits[0].len;
+            re->literal_only = 1;
+        }
+        re->pre = sv_prefilter_new(&pre);
+    }
+    sv_litset_free(&pre);
+    if (sv_lit_required(re->ast, &req))
+        return -1;
+    if (!req.infinite && req.n > 0)
+        re->required = sv_prefilter_new(&req);
+    sv_litset_free(&req);
+    return 0;
+}
+
+const sv_prefilter *sv_regex_required(const sieve_regex *re) {
+    return re->required ? re->required : re->pre;
 }
 
 sieve_regex *sieve_compile(const char *pattern, size_t len, unsigned flags, sieve_error *err) {
@@ -61,6 +106,10 @@ sieve_regex *sieve_compile(const char *pattern, size_t len, unsigned flags, siev
         goto fail;
     re->onepass = sv_onepass_build(re->prog);
     re->nullable = sv_ast_nullable(re->ast);
+    if (setup_literals(re)) {
+        sv_set_error(err, SIEVE_ERR_NOMEM, 0, "out of memory");
+        goto fail;
+    }
     return re;
 fail:
     if (err->code == SIEVE_OK)
@@ -288,6 +337,29 @@ static int meta_search(const sieve_regex *re, sieve_cache *c, const sieve_input 
     int r;
     size_t k, ms, me;
     if (!make_search(re, in, &s))
+        return 0;
+    if (re->literal_only && ns <= 2) {
+        /* The whole regex is one literal string. */
+        const uint8_t *hit;
+        if (s.anchored) {
+            if (s.end - s.start < re->literal_len ||
+                memcmp(s.text + s.start, re->literal, re->literal_len) != 0)
+                return 0;
+            hit = s.text + s.start;
+        } else {
+            hit = sv_memmem(s.text + s.start, s.end - s.start, re->literal, re->literal_len);
+            if (!hit)
+                return 0;
+        }
+        if (ns == 2) {
+            caps[0].start = (size_t)(hit - s.text);
+            caps[0].end = caps[0].start + re->literal_len;
+        }
+        return 1;
+    }
+    /* Quick rejection: a literal that every match contains is missing. */
+    if (re->required && !s.anchored && s.end - s.start >= 256 &&
+        sv_prefilter_find(re->required, s.text, s.start, s.end) == SIZE_MAX)
         return 0;
     for (k = 0; k < c->nslots; k++)
         c->slots[k] = SIEVE_NOPOS;

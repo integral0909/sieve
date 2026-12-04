@@ -401,8 +401,10 @@ struct sieve_regex {
     sv_prefilter *pre;      /* prefix prefilter */
     sv_prefilter *required; /* required literal prefilter (quick reject) */
     int literal_only;       /* pattern is exactly one literal string */
-    int nullable;           /* can match the empty string */
-    sieve_cache *cache;     /* for the convenience API */
+    uint8_t *literal;
+    size_t literal_len;
+    int nullable;       /* can match the empty string */
+    sieve_cache *cache; /* for the convenience API */
 };
 
 struct sieve_cache {

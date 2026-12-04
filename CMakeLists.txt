@@ -40,6 +40,7 @@ set(SIEVE_SOURCES
   src/backtrack.c
   src/compile.c
   src/dfa.c
+  src/literal.c
   src/onepass.c
   src/parse.c
   src/pikevm.c
@@ -61,13 +62,14 @@ if(SIEVE_BUILD_TESTS)
     tests/harness.c
     tests/ref.c
     tests/test_cases.c
+    tests/test_literal.c
     tests/test_main.c
     tests/test_parse.c
   )
   target_include_directories(sieve_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(sieve_tests PRIVATE sieve)
   sieve_warnings(sieve_tests)
-  foreach(suite parse cases)
+  foreach(suite parse cases literal)
     add_test(NAME ${suite} COMMAND sieve_tests ${suite})
   endforeach()
 
