@@ -266,9 +266,8 @@ To regenerate the Unicode tables, download `UnicodeData.txt`, `Scripts.txt`,
   (`-DSIEVE_SANITIZE=ON`), with leak checking on Linux.
 - **Compilers**: built with `-Wall -Wextra -Wpedantic -Wshadow -Wconversion
   -Werror` and tested with Apple clang 15 on macOS and with GCC 13.3 and
-  Clang 18.1 on Ubuntu 24.04 (in a container). The Windows (MSVC) CI job has
-  not been run yet at the time of writing; the Windows code paths in
-  `tool/platform.c` have not been compiled.
+  Clang 18.1 on Ubuntu 24.04 (in a container). CI also builds with MSVC 19.52
+  on Windows (without `-Werror`) and runs the full test suite there.
 
 ## Performance
 
@@ -329,9 +328,8 @@ Aho-Corasick automaton, which is the main reason grep wins on literal sets.
 ## Status
 
 Version 0.1.0. The library, the tool and the tests described above work on
-macOS and Linux. Known gaps:
+macOS, Linux and Windows. Known gaps:
 
-- Windows support is written but not yet compiled or tested.
 - Regex sets use the Pike VM only, so they are much slower than single
   regexes on large inputs.
 - The lazy DFA gives up when a Unicode word boundary (`\b`) meets a
