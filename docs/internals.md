@@ -83,7 +83,7 @@ consing, so identical subtrees become one set of instructions.
 **Reverse programs.** Finding where a match starts uses a second program
 that reads text backwards: concatenations are reversed, assertions swap
 (`^` and `$`, `\A` and `\z`), captures are dropped and UTF-8 sequences are
-read last byte first. Reversed sequences do not share prefixes nicely
+read last byte first. Reversed sequences rarely have clean common prefixes
 (`[80-BF][A0-BF][E0]` and `[80-BF][80-BF][E1-EF]` overlap in the second
 position), and a deterministic trie for them can take quadratic time. So the
 reverse class is built by reversing every edge of the merged forward
