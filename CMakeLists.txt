@@ -17,7 +17,7 @@ endif()
 
 function(sieve_warnings target)
   if(MSVC)
-    target_compile_options(${target} PRIVATE /W3)
+    target_compile_options(${target} PRIVATE /W3 /utf-8)
     target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
     if(SIEVE_WERROR)
       target_compile_options(${target} PRIVATE /WX)
@@ -37,8 +37,12 @@ endif()
 
 set(SIEVE_SOURCES
   src/ast.c
+  src/backtrack.c
   src/compile.c
   src/parse.c
+  src/pikevm.c
+  src/prefilter.c
+  src/regex.c
   src/unicode_tables.c
   src/util.c
 )
@@ -51,13 +55,17 @@ sieve_warnings(sieve)
 if(SIEVE_BUILD_TESTS)
   enable_testing()
   add_executable(sieve_tests
+    tests/cases.c
+    tests/harness.c
+    tests/ref.c
+    tests/test_cases.c
     tests/test_main.c
     tests/test_parse.c
   )
   target_include_directories(sieve_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(sieve_tests PRIVATE sieve)
   sieve_warnings(sieve_tests)
-  foreach(suite parse)
+  foreach(suite parse cases)
     add_test(NAME ${suite} COMMAND sieve_tests ${suite})
   endforeach()
 endif()

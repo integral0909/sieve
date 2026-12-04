@@ -284,12 +284,7 @@ typedef struct {
     sv_sparse set[2];
     size_t *slots[2]; /* per instruction slot tables */
     uint32_t nslots;  /* slots per thread actually tracked */
-    struct {
-        uint32_t pc;
-        uint32_t slot;
-        size_t val;
-        int restore;
-    } *stack;
+    void *stack;
     size_t stack_cap;
     size_t *scratch;
     unsigned char *matched; /* set mode */
@@ -308,11 +303,7 @@ typedef struct {
     const sv_prog *prog;
     uint64_t *visited;
     size_t visited_words;
-    struct {
-        uint32_t pc;
-        uint32_t slot; /* UINT32_MAX for an explore job */
-        size_t pos;    /* or saved slot value */
-    } *stack;
+    void *stack;
     size_t stack_len, stack_cap;
     size_t *slots;
 } sv_bt;
