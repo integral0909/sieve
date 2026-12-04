@@ -204,6 +204,34 @@ int plat_cpu_count(void) {
     return (int)si.dwNumberOfProcessors;
 }
 
+/* The argv the C runtime builds is in the ANSI code page, which loses
+ * characters outside it. Rebuild it from the wide command line instead. */
+char **plat_utf8_argv(int argc, char **argv) {
+    int n, i;
+    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &n);
+    char **out;
+    if (!wargv)
+        return argv;
+    if (n != argc) {
+        LocalFree(wargv);
+        return argv;
+    }
+    out = (char **)calloc((size_t)n + 1, sizeof(char *));
+    if (!out) {
+        LocalFree(wargv);
+        return argv;
+    }
+    for (i = 0; i < n; i++) {
+        out[i] = from_wide(wargv[i]);
+        if (!out[i]) {
+            LocalFree(wargv);
+            return argv;
+        }
+    }
+    LocalFree(wargv);
+    return out;
+}
+
 struct plat_mutex {
     CRITICAL_SECTION cs;
 };
@@ -376,6 +404,11 @@ void plat_stdout_binary(void) {}
 int plat_cpu_count(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (int)n : 1;
+}
+
+char **plat_utf8_argv(int argc, char **argv) {
+    (void)argc;
+    return argv;
 }
 
 struct plat_mutex {

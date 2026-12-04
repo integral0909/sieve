@@ -30,6 +30,11 @@ int plat_stdin_is_tty(void);
 int plat_cpu_count(void);
 void plat_stdout_binary(void);
 
+/* Command line arguments as UTF-8. On Windows the C runtime's argv uses the
+ * ANSI code page, so this rebuilds it from the wide command line; elsewhere
+ * it returns argv unchanged. The result lives for the whole program. */
+char **plat_utf8_argv(int argc, char **argv);
+
 /* Threads */
 typedef struct plat_mutex plat_mutex;
 typedef struct plat_cond plat_cond;

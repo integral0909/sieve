@@ -919,7 +919,7 @@ int main(int argc, char **argv) {
     plat_thread **threads = NULL;
     int nthreads = 0;
     static char outbuf[1 << 16];
-    parse_args(argc, argv);
+    parse_args(argc, plat_utf8_argv(argc, argv));
     plat_stdout_binary();
     setvbuf(stdout, outbuf, _IOFBF, sizeof outbuf);
     g_lock = plat_mutex_new();
