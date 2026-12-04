@@ -147,7 +147,7 @@ static void replace_check(const char *pat, const char *text, const char *repl, s
 static void replace(void) {
     REPL("a", "banana", "o", 0, "bonono");
     REPL("a", "banana", "o", 2, "bonona");
-    REPL("(\\w+)@(\\w+)", "x joe@site y", "$2 at $1", 0, "x site at joe y");
+    REPL("(\\w+):(\\w+)", "x joe:site y", "$2 at $1", 0, "x site at joe y");
     REPL("(?P<k>\\w+)=(?P<v>\\w+)", "a=1, b=2", "${v}=${k}", 0, "1=a, 2=b");
     REPL("(?P<k>\\w+)=(?P<v>\\w+)", "a=1", "$v:$k", 0, "1:a");
     REPL("(\\d)", "a1b2", "<$1$1>", 0, "a<11>b<22>");
@@ -198,11 +198,11 @@ static void sets(void) {
 }
 
 static void caches(void) {
-    sieve_regex *re = re_new("(\\w+)@(\\w+)");
+    sieve_regex *re = re_new("(\\w+)#(\\w+)");
     sieve_cache *c1 = sieve_cache_new(re), *c2 = sieve_cache_new(re);
     sieve_input in;
     sieve_span caps[3];
-    const char *t = "mail a@b now";
+    const char *t = "mail a#b now";
     in.text = t;
     in.len = strlen(t);
     in.start = 0;

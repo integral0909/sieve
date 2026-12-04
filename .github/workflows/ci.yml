@@ -1,0 +1,85 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    name: linux (${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: configure
+        run: cmake -S . -B build -DCMAKE_C_COMPILER=${{ matrix.cc }} -DSIEVE_WERROR=ON -DCMAKE_BUILD_TYPE=Release
+      - name: build
+        run: cmake --build build -j 4
+      - name: test
+        run: ctest --test-dir build --output-on-failure
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: configure
+        run: cmake -S . -B build -DSIEVE_WERROR=ON -DCMAKE_BUILD_TYPE=Release
+      - name: build
+        run: cmake --build build -j 4
+      - name: test
+        run: ctest --test-dir build --output-on-failure
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: configure
+        run: cmake -S . -B build
+      - name: build
+        run: cmake --build build --config Release
+      - name: test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: configure
+        run: cmake -S . -B build -DCMAKE_C_COMPILER=clang -DSIEVE_SANITIZE=ON -DSIEVE_WERROR=ON -DCMAKE_BUILD_TYPE=Debug
+      - name: build
+        run: cmake --build build -j 4
+      - name: test
+        run: ctest --test-dir build --output-on-failure
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1
+
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install clang-format 18
+        run: pip install clang-format==18.1.8
+      - name: check
+        run: clang-format --dry-run --Werror include/*.h src/*.c src/*.h tests/*.c tests/*.h tool/*.c tool/*.h fuzz/*.c
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: configure
+        run: cmake -S . -B build -DCMAKE_C_COMPILER=clang -DSIEVE_FUZZER=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - name: build
+        run: cmake --build build -j 4
+      - name: differential fuzzer
+        run: ./build/sieve_fuzz 30000 ${{ github.run_number }}
+      - name: libFuzzer
+        run: |
+          mkdir -p corpus
+          printf '\000(a|b)*c\nxxababc' > corpus/1
+          printf '\001(?P<x>\\w+):(\\w+)\nkey a:b' > corpus/2
+          printf '\000\\bfoo\\b|[0-9]{2,4}\nfoo 1234 x' > corpus/3
+          ./build/sieve_libfuzzer -max_total_time=60 -max_len=300 corpus
