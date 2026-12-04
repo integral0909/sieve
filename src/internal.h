@@ -401,6 +401,7 @@ struct sieve_regex {
     sv_prefilter *pre;      /* prefix prefilter */
     sv_prefilter *required; /* required literal prefilter (quick reject) */
     int literal_only;       /* pattern is exactly one literal string */
+    int nullable;           /* can match the empty string */
     sieve_cache *cache;     /* for the convenience API */
 };
 

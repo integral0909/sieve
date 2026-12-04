@@ -16,12 +16,23 @@ typedef struct {
     uint32_t head, tail; /* patch list */
 } frag;
 
+#define CLASS_CACHE 16
+
+struct trie_s;
+
 typedef struct {
     SV_VEC(sv_inst) insts;
     SV_VEC(sv_brange) ranges;
     int reverse;
     int failed;
     sieve_error *err;
+    /* Recently built class tries, reused when a class repeats. */
+    struct {
+        sv_ranges r;
+        struct trie_s *T;
+        uint32_t root;
+    } cache[CLASS_CACHE];
+    int ncache;
 } compiler;
 
 static void cfail(compiler *C, int code, const char *msg) {
@@ -158,10 +169,33 @@ typedef struct {
     uint32_t inst; /* emitted instruction or NIL */
 } tnode;
 
-typedef struct {
+typedef struct trie_s {
     SV_VEC(tnode) nodes;
     int failed;
 } trie;
+
+static void trie_free(trie *T) {
+    size_t i;
+    if (!T)
+        return;
+    for (i = 0; i < T->nodes.len; i++)
+        SV_FREE(T->nodes.data[i].t);
+    SV_FREE(T->nodes);
+    free(T);
+}
+
+static void compiler_free_cache(compiler *C) {
+    int i;
+    for (i = 0; i < C->ncache; i++) {
+        sv_ranges_free(&C->cache[i].r);
+        trie_free(C->cache[i].T);
+    }
+    C->ncache = 0;
+}
+
+static int ranges_equal(const sv_ranges *a, const sv_ranges *b) {
+    return a->n == b->n && memcmp(a->r, b->r, a->n * sizeof *a->r) == 0;
+}
 
 static uint32_t trie_new_node(trie *T) {
     tnode n;
@@ -207,11 +241,6 @@ static uint32_t trie_fresh(trie *T, const uint8_t *lo, const uint8_t *hi, int n)
     return id;
 }
 
-static int trans_cmp(const void *a, const void *b) {
-    const trans *x = (const trans *)a, *y = (const trans *)b;
-    return (int)x->lo - (int)y->lo;
-}
-
 static void trie_insert(trie *T, uint32_t node, const uint8_t *lo, const uint8_t *hi, int n) {
     SV_VEC(trans) out = {0};
     size_t i, len;
@@ -220,10 +249,40 @@ static void trie_insert(trie *T, uint32_t node, const uint8_t *lo, const uint8_t
     if (T->failed)
         return;
     len = T->nodes.data[node].t.len;
+    /* Fast paths: forward UTF-8 sequences arrive in increasing order, so
+     * the new range either follows the last one or equals it. */
+    if (len == 0 || T->nodes.data[node].t.data[len - 1].hi < rlo) {
+        trans x;
+        x.lo = (uint8_t)rlo;
+        x.hi = (uint8_t)rhi;
+        x.child = trie_fresh(T, lo + 1, hi + 1, n - 1);
+        if (T->failed || SV_PUSH(T->nodes.data[node].t, x))
+            T->failed = 1;
+        return;
+    }
+    {
+        trans last = T->nodes.data[node].t.data[len - 1];
+        if (last.lo == rlo && last.hi == rhi) {
+            if (n == 1 || last.child == LEAF)
+                return;
+            if (T->nodes.data[last.child].refs == 1) {
+                trie_insert(T, last.child, lo + 1, hi + 1, n - 1);
+                return;
+            }
+        }
+    }
     for (i = 0; i < len && !T->failed; i++) {
         trans t = T->nodes.data[node].t.data[i];
         trans x;
         int olo, ohi, uses = 0;
+        if (t.lo > rhi && cur <= rhi) {
+            x.lo = (uint8_t)cur;
+            x.hi = (uint8_t)rhi;
+            x.child = trie_fresh(T, lo + 1, hi + 1, n - 1);
+            if (SV_PUSH(out, x))
+                T->failed = 1;
+            cur = rhi + 1;
+        }
         if (t.hi < rlo || t.lo > rhi) {
             if (SV_PUSH(out, t))
                 T->failed = 1;
@@ -292,7 +351,6 @@ static void trie_insert(trie *T, uint32_t node, const uint8_t *lo, const uint8_t
         SV_FREE(out);
         return;
     }
-    qsort(out.data, out.len, sizeof *out.data, trans_cmp);
     SV_FREE(T->nodes.data[node].t);
     T->nodes.data[node].t.data = out.data;
     T->nodes.data[node].t.len = out.len;
@@ -499,6 +557,206 @@ static uint32_t emit_node(emitter *E, uint32_t node) {
     return inst;
 }
 
+/* Reverse programs: reverse the edges of the forward class automaton (after
+ * merging equal nodes). The result may be nondeterministic, which the NFA
+ * engines and the DFA handle; building a deterministic reverse trie can
+ * take quadratic time for large classes. */
+typedef struct {
+    uint32_t from, to;
+    uint8_t lo, hi;
+    uint32_t patch_at; /* (index << 2) | field of the emitted transition */
+} redge;
+
+static int redge_cmp(const void *a, const void *b) {
+    const redge *x = (const redge *)a, *y = (const redge *)b;
+    if (x->from != y->from)
+        return x->from < y->from ? -1 : 1;
+    if (x->lo != y->lo)
+        return x->lo < y->lo ? -1 : 1;
+    return (int)x->hi - (int)y->hi;
+}
+
+/* Assign canonical ids bottom-up so equal subtrees share an id. */
+static uint32_t canon_node(trie *T, uint32_t node, uint32_t *canon, uint32_t *ncanon,
+                           SV_VEC(uint32_t) * keys, uint32_t *table, size_t tcap,
+                           uint32_t *table_id) {
+    tnode *nd;
+    uint32_t key[1 + 2 * 256];
+    size_t i, nk, slot;
+    if (canon[node] != NIL)
+        return canon[node];
+    for (i = 0; i < T->nodes.data[node].t.len; i++) {
+        uint32_t ch = T->nodes.data[node].t.data[i].child;
+        if (ch != LEAF)
+            canon_node(T, ch, canon, ncanon, keys, table, tcap, table_id);
+    }
+    nd = &T->nodes.data[node];
+    key[0] = (uint32_t)nd->t.len;
+    for (i = 0; i < nd->t.len; i++) {
+        key[1 + 2 * i] = ((uint32_t)nd->t.data[i].lo << 8) | nd->t.data[i].hi;
+        key[2 + 2 * i] = nd->t.data[i].child == LEAF ? LEAF : canon[nd->t.data[i].child];
+    }
+    nk = 1 + 2 * nd->t.len;
+    slot = (size_t)(hash_key(key, nk) & (tcap - 1));
+    while (table[slot]) {
+        uint32_t off = table[slot] - 1;
+        if (keys->data[off] == key[0] &&
+            memcmp(keys->data + off, key, nk * sizeof(uint32_t)) == 0) {
+            canon[node] = table_id[slot];
+            return canon[node];
+        }
+        slot = (slot + 1) & (tcap - 1);
+    }
+    table[slot] = (uint32_t)keys->len + 1;
+    for (i = 0; i < nk; i++)
+        if (SV_PUSH(*keys, key[i]))
+            T->failed = 1;
+    table_id[slot] = (*ncanon)++;
+    canon[node] = table_id[slot];
+    return canon[node];
+}
+
+static frag emit_reverse(compiler *C, trie *T, uint32_t root) {
+    frag f = fail_frag();
+    size_t nn = T->nodes.len, tcap = 64, i, j;
+    uint32_t *canon = (uint32_t *)malloc(nn * sizeof(uint32_t));
+    uint32_t *table, *table_id, *entry = NULL, *rep = NULL;
+    uint8_t *done = NULL;
+    SV_VEC(uint32_t) keys = {0};
+    SV_VEC(redge) edges = {0};
+    uint32_t ncanon = 0, leafid, rootid;
+    while (tcap < nn * 2)
+        tcap *= 2;
+    table = (uint32_t *)sv_calloc(tcap, sizeof(uint32_t));
+    table_id = (uint32_t *)sv_calloc(tcap, sizeof(uint32_t));
+    if (!canon || !table || !table_id) {
+        cfail(C, SIEVE_ERR_NOMEM, "out of memory");
+        goto out;
+    }
+    for (i = 0; i < nn; i++)
+        canon[i] = NIL;
+    rootid = canon_node(T, root, canon, &ncanon, (void *)&keys, table, tcap, table_id);
+    leafid = ncanon;
+    rep = (uint32_t *)malloc((ncanon + 1) * sizeof(uint32_t));
+    done = (uint8_t *)sv_calloc(ncanon + 1, 1);
+    entry = (uint32_t *)malloc((ncanon + 1) * sizeof(uint32_t));
+    if (T->failed || !rep || !done || !entry) {
+        cfail(C, SIEVE_ERR_NOMEM, "out of memory");
+        goto out;
+    }
+    for (i = 0; i < nn; i++)
+        if (canon[i] != NIL)
+            rep[canon[i]] = (uint32_t)i;
+    /* Reverse every edge of every canonical node once. */
+    for (i = 0; i < ncanon; i++) {
+        const tnode *nd = &T->nodes.data[rep[i]];
+        for (j = 0; j < nd->t.len; j++) {
+            redge e;
+            e.from = nd->t.data[j].child == LEAF ? leafid : canon[nd->t.data[j].child];
+            e.to = (uint32_t)i;
+            e.lo = nd->t.data[j].lo;
+            e.hi = nd->t.data[j].hi;
+            e.patch_at = NIL;
+            if (SV_PUSH(edges, e)) {
+                cfail(C, SIEVE_ERR_NOMEM, "out of memory");
+                goto out;
+            }
+        }
+    }
+    qsort(edges.data, edges.len, sizeof *edges.data, redge_cmp);
+    for (i = 0; i <= ncanon; i++)
+        entry[i] = NIL;
+    /* Emit each reverse node: its edges split into groups of disjoint
+     * ranges; each group is one RANGE or SPARSE, joined by SPLITs. */
+    for (i = 0; i < edges.len;) {
+        uint32_t from = edges.data[i].from;
+        size_t end = i, k;
+        uint32_t groups[64];
+        int ng = 0, g;
+        while (end < edges.len && edges.data[end].from == from)
+            end++;
+        {
+            uint8_t used[256];
+            size_t remaining = end - i;
+            uint8_t *taken = (uint8_t *)sv_calloc(end - i, 1);
+            if (!taken) {
+                cfail(C, SIEVE_ERR_NOMEM, "out of memory");
+                goto out;
+            }
+            while (remaining > 0 && !C->failed) {
+                uint32_t base = (uint32_t)C->ranges.len, cnt = 0, inst;
+                int last_hi = -1;
+                memset(used, 0, sizeof used);
+                for (k = i; k < end; k++) {
+                    redge *e = &edges.data[k];
+                    sv_brange br;
+                    if (taken[k - i] || (int)e->lo <= last_hi)
+                        continue;
+                    br.lo = e->lo;
+                    br.hi = e->hi;
+                    br.next = NIL;
+                    if (SV_PUSH(C->ranges, br)) {
+                        cfail(C, SIEVE_ERR_NOMEM, "out of memory");
+                        break;
+                    }
+                    e->patch_at = mkpatch(base + cnt, 2);
+                    cnt++;
+                    last_hi = e->hi;
+                    taken[k - i] = 1;
+                    remaining--;
+                }
+                inst = emit(C, SV_OP_SPARSE, 0, 0, base, cnt);
+                if (inst == NIL)
+                    break;
+                if (ng < 64) {
+                    groups[ng++] = inst;
+                } else {
+                    /* Chain overflow groups behind the last split. */
+                    uint32_t s2 = emit(C, SV_OP_SPLIT, 0, 0, groups[63], inst);
+                    groups[63] = s2;
+                }
+            }
+            free(taken);
+            if (C->failed)
+                goto out;
+        }
+        /* SPLIT chain over the groups. */
+        {
+            uint32_t head = groups[ng - 1];
+            for (g = ng - 2; g >= 0; g--) {
+                uint32_t sp = emit(C, SV_OP_SPLIT, 0, 0, groups[g], head);
+                if (sp == NIL)
+                    goto out;
+                head = sp;
+            }
+            entry[from] = head;
+        }
+        i = end;
+    }
+    /* Patch edge targets. */
+    f.head = f.tail = NIL;
+    for (i = 0; i < edges.len; i++) {
+        redge *e = &edges.data[i];
+        if (e->to == rootid) {
+            C->ranges.data[e->patch_at >> 2].next = NIL;
+            plist_append(C, &f.head, &f.tail, e->patch_at, e->patch_at);
+        } else {
+            C->ranges.data[e->patch_at >> 2].next = entry[e->to];
+        }
+    }
+    f.start = entry[leafid];
+out:
+    free(canon);
+    free(table);
+    free(table_id);
+    free(entry);
+    free(rep);
+    free(done);
+    SV_FREE(keys);
+    SV_FREE(edges);
+    return f;
+}
+
 static frag c_class(compiler *C, const sv_ranges *cls) {
     sv_ranges r = {0};
     size_t i;
@@ -555,46 +813,80 @@ static frag c_class(compiler *C, const sv_ranges *cls) {
         return f;
     }
     {
-        trie T;
-        seq_ctx sx;
+        trie *T = NULL;
+        uint32_t root = NIL;
         emitter E;
-        memset(&T, 0, sizeof T);
+        int k, cached = 0;
         memset(&E, 0, sizeof E);
-        sx.T = &T;
-        sx.reverse = C->reverse;
-        sx.root = trie_new_node(&T);
-        if (sx.root != NIL) {
-            for (i = 0; i < r.n && !T.failed; i++)
-                utf8_sequences(r.r[i].lo, r.r[i].hi, seq_insert, &sx);
+        for (k = 0; k < C->ncache; k++) {
+            if (ranges_equal(&C->cache[k].r, &r)) {
+                T = C->cache[k].T;
+                root = C->cache[k].root;
+                cached = 1;
+                break;
+            }
         }
-        if (T.failed || sx.root == NIL) {
+        if (!T) {
+            seq_ctx sx;
+            T = (trie *)calloc(1, sizeof *T);
+            if (!T) {
+                cfail(C, SIEVE_ERR_NOMEM, "out of memory");
+                sv_ranges_free(&r);
+                return f;
+            }
+            sx.T = T;
+            sx.reverse = 0;
+            sx.root = trie_new_node(T);
+            if (sx.root != NIL) {
+                for (i = 0; i < r.n && !T->failed; i++)
+                    utf8_sequences(r.r[i].lo, r.r[i].hi, seq_insert, &sx);
+            }
+            root = sx.root;
+            if (T->failed || root == NIL) {
+                cfail(C, SIEVE_ERR_NOMEM, "out of memory");
+                trie_free(T);
+                sv_ranges_free(&r);
+                return f;
+            }
+        }
+        if (C->reverse) {
+            f = emit_reverse(C, T, root);
+            goto emitted;
+        }
+        for (i = 0; i < T->nodes.len; i++)
+            T->nodes.data[i].inst = NIL;
+        E.C = C;
+        E.T = T;
+        E.head = E.tail = NIL;
+        E.cs.tcap = 64;
+        while (E.cs.tcap < T->nodes.len * 2)
+            E.cs.tcap *= 2;
+        E.cs.table = (uint32_t *)sv_calloc(E.cs.tcap, sizeof(uint32_t));
+        E.cs.insts = (uint32_t *)sv_calloc(E.cs.tcap, sizeof(uint32_t));
+        if (!E.cs.table || !E.cs.insts) {
             cfail(C, SIEVE_ERR_NOMEM, "out of memory");
         } else {
-            E.C = C;
-            E.T = &T;
-            E.head = E.tail = NIL;
-            E.cs.tcap = 64;
-            while (E.cs.tcap < T.nodes.len * 2)
-                E.cs.tcap *= 2;
-            E.cs.table = (uint32_t *)sv_calloc(E.cs.tcap, sizeof(uint32_t));
-            E.cs.insts = (uint32_t *)sv_calloc(E.cs.tcap, sizeof(uint32_t));
-            if (!E.cs.table || !E.cs.insts) {
-                cfail(C, SIEVE_ERR_NOMEM, "out of memory");
-            } else {
-                uint32_t start = emit_node(&E, sx.root);
-                if (start != NIL) {
-                    f.start = start;
-                    f.head = E.head;
-                    f.tail = E.tail;
-                }
+            uint32_t start = emit_node(&E, root);
+            if (start != NIL) {
+                f.start = start;
+                f.head = E.head;
+                f.tail = E.tail;
             }
-            free(E.cs.table);
-            free(E.cs.insts);
-            SV_FREE(E.cs.keys);
         }
-        for (i = 0; i < T.nodes.len; i++)
-            SV_FREE(T.nodes.data[i].t);
-        SV_FREE(T.nodes);
+        free(E.cs.table);
+        free(E.cs.insts);
+        SV_FREE(E.cs.keys);
+    emitted:
+        if (!cached) {
+            if (C->ncache < CLASS_CACHE) {
+                C->cache[C->ncache].r = r;
+                C->cache[C->ncache].T = T;
+                C->cache[C->ncache].root = root;
+                C->ncache++;
+                return f;
+            }
+            trie_free(T);
+        }
     }
     sv_ranges_free(&r);
     return f;
@@ -827,6 +1119,7 @@ static sv_prog *finish(compiler *C, uint32_t start_anchored, int unanchored_loop
                        sieve_error *err) {
     sv_prog *p;
     uint32_t i;
+    compiler_free_cache(C);
     if (!C->failed && unanchored_loop) {
         uint32_t s = emit(C, SV_OP_SPLIT, 0, 0, start_anchored, NIL);
         uint32_t any = emit(C, SV_OP_RANGE, 0, 255, s, 0);

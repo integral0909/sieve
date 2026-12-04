@@ -39,6 +39,8 @@ set(SIEVE_SOURCES
   src/ast.c
   src/backtrack.c
   src/compile.c
+  src/dfa.c
+  src/onepass.c
   src/parse.c
   src/pikevm.c
   src/prefilter.c
@@ -68,4 +70,10 @@ if(SIEVE_BUILD_TESTS)
   foreach(suite parse cases)
     add_test(NAME ${suite} COMMAND sieve_tests ${suite})
   endforeach()
+
+  add_executable(sieve_fuzz tests/fuzz_diff.c tests/harness.c tests/ref.c)
+  target_include_directories(sieve_fuzz PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(sieve_fuzz PRIVATE sieve)
+  sieve_warnings(sieve_fuzz)
+  add_test(NAME fuzz_short COMMAND sieve_fuzz 3000 1)
 endif()

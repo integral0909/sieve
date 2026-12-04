@@ -12,6 +12,7 @@ void sieve_free(sieve_regex *re) {
     sieve_cache_free(re->cache);
     sv_prog_free(re->prog);
     sv_prog_free(re->rprog);
+    sv_onepass_free(re->onepass);
     sv_ast_free(re->ast);
     if (re->names) {
         for (i = 0; i <= re->ngroups; i++)
@@ -58,6 +59,8 @@ sieve_regex *sieve_compile(const char *pattern, size_t len, unsigned flags, siev
     re->rprog = sv_compile(re->ast, re->ngroups, 1, err);
     if (!re->rprog)
         goto fail;
+    re->onepass = sv_onepass_build(re->prog);
+    re->nullable = sv_ast_nullable(re->ast);
     return re;
 fail:
     if (err->code == SIEVE_OK)
@@ -90,6 +93,8 @@ const char *sieve_capture_name(const sieve_regex *re, size_t index) {
 /* Caches                                                               */
 /* ------------------------------------------------------------------ */
 
+#define DFA_CACHE_BYTES (2u * 1024u * 1024u)
+
 sieve_cache *sieve_cache_new(const sieve_regex *re) {
     sieve_cache *c = (sieve_cache *)calloc(1, sizeof *c);
     if (!c)
@@ -113,8 +118,19 @@ void sieve_cache_free(sieve_cache *c) {
         return;
     sv_pike_free(&c->pike);
     sv_bt_free(&c->bt);
+    sv_dfa_free(c->fwd);
+    sv_dfa_free(c->rev);
     free(c->slots);
     free(c);
+}
+
+/* The DFAs are created on first use. Returns 0 if they are unavailable. */
+static int ensure_dfas(const sieve_regex *re, sieve_cache *c) {
+    if (!c->fwd)
+        c->fwd = sv_dfa_new(re->prog, SV_DFA_LEFTMOST_FIRST, DFA_CACHE_BYTES);
+    if (!c->rev)
+        c->rev = sv_dfa_new(re->rprog, SV_DFA_ALL, DFA_CACHE_BYTES);
+    return c->fwd && c->rev;
 }
 
 /* ------------------------------------------------------------------ */
@@ -158,10 +174,73 @@ static uint32_t want_slots(const sieve_regex *re, size_t ncaps) {
     return (uint32_t)n;
 }
 
+/* Run the one-pass DFA at every start position (testing only). */
+static int onepass_scan(const sieve_regex *re, const sv_search *s, size_t *slots, uint32_t ns) {
+    sv_search t = *s;
+    size_t at;
+    for (at = s->start; at <= s->end; at++) {
+        int r;
+        t.start = at;
+        t.anchored = 1;
+        r = sv_onepass_search(re->onepass, &t, slots, ns);
+        if (r != 0 || s->anchored)
+            return r;
+    }
+    return 0;
+}
+
+/* Find the match span with the DFAs. Returns 1 with *ms, *me set, 0 for no
+ * match, SV_GAVE_UP, or a negative error. */
+static int dfa_span(const sieve_regex *re, sieve_cache *c, const sv_search *s,
+                    const sv_prefilter *pre, size_t *ms, size_t *me) {
+    size_t end, start;
+    sv_search rs;
+    int r;
+    if (!ensure_dfas(re, c))
+        return SV_GAVE_UP;
+    r = sv_dfa_find_fwd(c->fwd, s, pre, &end);
+    if (r != 1)
+        return r;
+    if (s->earliest) {
+        *ms = *me = end;
+        return 1;
+    }
+    if (s->anchored) {
+        *ms = s->start;
+        *me = end;
+        return 1;
+    }
+    rs = *s;
+    rs.end = end;
+    rs.anchored = 1;
+    r = sv_dfa_find_rev(c->rev, &rs, &start);
+    if (r != 1)
+        return r == 0 ? SV_GAVE_UP : r; /* 0 would be a bug; fall back */
+    *ms = start;
+    *me = end;
+    return 1;
+}
+
+/* Fill capture slots for a match known to span [ms, me]. */
+static int captures_in(const sieve_regex *re, sieve_cache *c, const sv_search *s, size_t ms,
+                       size_t me, uint32_t ns) {
+    sv_search w = *s;
+    w.start = ms;
+    w.end = me;
+    w.anchored = 1;
+    w.earliest = 0;
+    if (re->onepass)
+        return sv_onepass_search(re->onepass, &w, c->slots, ns);
+    if (sv_bt_fits(re->prog, me - ms))
+        return sv_bt_search(&c->bt, &w, c->slots, ns);
+    return sv_pike_search(&c->pike, &w, NULL, c->slots, ns);
+}
+
 int sv_search_engine(const sieve_regex *re, sieve_cache *c, const sieve_input *in, int engine,
                      sieve_span *caps, size_t ncaps) {
     sv_search s;
     uint32_t ns = want_slots(re, ncaps);
+    const sv_prefilter *pre = (in->flags & SV_INPUT_NO_PREFILTER) ? NULL : re->pre;
     int r;
     size_t k;
     if (!make_search(re, in, &s))
@@ -170,12 +249,29 @@ int sv_search_engine(const sieve_regex *re, sieve_cache *c, const sieve_input *i
         c->slots[k] = SIEVE_NOPOS;
     switch (engine) {
     case SV_ENGINE_PIKE:
-        r = sv_pike_search(&c->pike, &s, NULL, c->slots, ns);
+        r = sv_pike_search(&c->pike, &s, pre, c->slots, ns);
         break;
     case SV_ENGINE_BACKTRACK:
         if (!sv_bt_fits(re->prog, s.end - s.start))
             return SV_NOT_APPLICABLE;
         r = sv_bt_search(&c->bt, &s, c->slots, ns);
+        break;
+    case SV_ENGINE_DFA: {
+        size_t ms, me;
+        r = dfa_span(re, c, &s, pre, &ms, &me);
+        if (r == SV_GAVE_UP)
+            return SV_NOT_APPLICABLE;
+        if (r == 1 && ns >= 2) {
+            c->slots[0] = ms;
+            c->slots[1] = me;
+            ns = 2;
+        }
+        break;
+    }
+    case SV_ENGINE_ONEPASS:
+        if (!re->onepass)
+            return SV_NOT_APPLICABLE;
+        r = onepass_scan(re, &s, c->slots, ns);
         break;
     default:
         return SV_NOT_APPLICABLE;
@@ -190,15 +286,29 @@ static int meta_search(const sieve_regex *re, sieve_cache *c, const sieve_input 
     sv_search s;
     uint32_t ns = want_slots(re, ncaps);
     int r;
-    size_t k;
+    size_t k, ms, me;
     if (!make_search(re, in, &s))
         return 0;
     for (k = 0; k < c->nslots; k++)
         c->slots[k] = SIEVE_NOPOS;
-    if (sv_bt_fits(re->prog, s.end - s.start))
-        r = sv_bt_search(&c->bt, &s, c->slots, ns);
-    else
-        r = sv_pike_search(&c->pike, &s, NULL, c->slots, ns);
+    r = dfa_span(re, c, &s, re->pre, &ms, &me);
+    if (r == 0)
+        return 0;
+    if (r == 1) {
+        if (ns > 2) {
+            r = captures_in(re, c, &s, ms, me, ns);
+            if (r != 1)
+                return r < 0 ? r : -SIEVE_ERR_NOMEM;
+        } else if (ns == 2) {
+            c->slots[0] = ms;
+            c->slots[1] = me;
+        }
+    } else if (r == SV_GAVE_UP) {
+        if (sv_bt_fits(re->prog, s.end - s.start))
+            r = sv_bt_search(&c->bt, &s, c->slots, ns);
+        else
+            r = sv_pike_search(&c->pike, &s, re->pre, c->slots, ns);
+    }
     if (r == 1)
         slots_to_caps(c->slots, ns, caps, ncaps);
     return r;
@@ -210,8 +320,15 @@ int sieve_search(const sieve_regex *re, sieve_cache *c, const sieve_input *in, s
     sieve_span one;
     if (ncaps == 0) {
         caps = &one;
-        ncaps = (in->flags & SIEVE_EARLIEST) ? 0 : 1;
+        ncaps = 1;
+        /* A yes/no search can stop at the first match, unless the regex can
+         * match the empty string: then the match might be an empty one
+         * inside a UTF-8 character, which is not reported, so a full search
+         * is needed. */
+        if ((in->flags & SIEVE_EARLIEST) && !re->nullable)
+            return meta_search(re, c, &cur, NULL, 0);
     }
+    cur.flags &= ~(unsigned)SIEVE_EARLIEST;
     for (;;) {
         int r = meta_search(re, c, &cur, caps, ncaps);
         if (r != 1 || ncaps == 0)

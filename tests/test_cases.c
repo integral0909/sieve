@@ -6,6 +6,8 @@
 #include "ref.h"
 #include "testutil.h"
 
+static unsigned long ran[SV_ENGINE_COUNT + 1];
+
 static void run_case(const sv_tcase *tc, unsigned long idx) {
     sieve_error err;
     sieve_regex *re = sieve_compile(tc->pattern, strlen(tc->pattern), tc->flags, &err);
@@ -41,6 +43,8 @@ static void run_case(const sv_tcase *tc, unsigned long idx) {
                 continue;
             }
             t_checks++;
+            if (!pass)
+                ran[engine]++;
             if (r != 0 || strcmp(got.s, g0 ? want0.s : tc->want) != 0) {
                 t_failures++;
                 fprintf(stderr,
@@ -59,6 +63,7 @@ static void run_case(const sv_tcase *tc, unsigned long idx) {
                 hbuf got = {0};
                 int r = h_iterate_ref(p.root, p.ngroups, tc->text, tlen, &got);
                 t_checks++;
+                ran[SV_ENGINE_COUNT]++;
                 if (r != 0 || strcmp(got.s, tc->want) != 0) {
                     t_failures++;
                     fprintf(stderr, "case %lu /%s/ on \"%s\" reference: want \"%s\" got \"%s\"\n",
@@ -78,5 +83,8 @@ void test_cases(void) {
     unsigned long i;
     for (i = 0; i < sv_ncases; i++)
         run_case(&sv_cases[i], i);
-    printf("  %lu table cases\n", sv_ncases);
+    printf("  %lu table cases; runs per engine:", sv_ncases);
+    for (i = 0; i < SV_ENGINE_COUNT; i++)
+        printf(" %s=%lu", h_engine_name((int)i), ran[i]);
+    printf(" reference=%lu\n", ran[SV_ENGINE_COUNT]);
 }
