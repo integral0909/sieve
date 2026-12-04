@@ -1,0 +1,8 @@
+/build*/
+/.scratch/
+*.o
+*.a
+*.obj
+*.exe
+.DS_Store
+/bench/corpus/
