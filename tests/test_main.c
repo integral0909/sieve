@@ -10,14 +10,15 @@ long t_failures;
 void test_parse(void);
 void test_cases(void);
 void test_literal(void);
+void test_api(void);
+void test_patho(void);
 
 static const struct {
     const char *name;
     void (*fn)(void);
 } suites[] = {
-    {"parse", test_parse},
-    {"cases", test_cases},
-    {"literal", test_literal},
+    {"parse", test_parse}, {"cases", test_cases}, {"literal", test_literal},
+    {"api", test_api},     {"patho", test_patho},
 };
 
 int main(int argc, char **argv) {

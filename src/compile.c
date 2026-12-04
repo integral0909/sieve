@@ -8,6 +8,8 @@
 
 #include "internal.h"
 
+typedef SV_VEC(uint32_t) u32vec;
+
 #define NIL UINT32_MAX
 #define LEAF (UINT32_MAX - 1)
 
@@ -577,9 +579,8 @@ static int redge_cmp(const void *a, const void *b) {
 }
 
 /* Assign canonical ids bottom-up so equal subtrees share an id. */
-static uint32_t canon_node(trie *T, uint32_t node, uint32_t *canon, uint32_t *ncanon,
-                           SV_VEC(uint32_t) * keys, uint32_t *table, size_t tcap,
-                           uint32_t *table_id) {
+static uint32_t canon_node(trie *T, uint32_t node, uint32_t *canon, uint32_t *ncanon, u32vec *keys,
+                           uint32_t *table, size_t tcap, uint32_t *table_id) {
     tnode *nd;
     uint32_t key[1 + 2 * 256];
     size_t i, nk, slot;
@@ -622,7 +623,7 @@ static frag emit_reverse(compiler *C, trie *T, uint32_t root) {
     uint32_t *canon = (uint32_t *)malloc(nn * sizeof(uint32_t));
     uint32_t *table, *table_id, *entry = NULL, *rep = NULL;
     uint8_t *done = NULL;
-    SV_VEC(uint32_t) keys = {0};
+    u32vec keys = {0};
     SV_VEC(redge) edges = {0};
     uint32_t ncanon = 0, leafid, rootid;
     while (tcap < nn * 2)
@@ -635,7 +636,7 @@ static frag emit_reverse(compiler *C, trie *T, uint32_t root) {
     }
     for (i = 0; i < nn; i++)
         canon[i] = NIL;
-    rootid = canon_node(T, root, canon, &ncanon, (void *)&keys, table, tcap, table_id);
+    rootid = canon_node(T, root, canon, &ncanon, &keys, table, tcap, table_id);
     leafid = ncanon;
     rep = (uint32_t *)malloc((ncanon + 1) * sizeof(uint32_t));
     done = (uint8_t *)sv_calloc(ncanon + 1, 1);
