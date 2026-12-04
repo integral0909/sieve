@@ -73,6 +73,14 @@ target_include_directories(sieve PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 sieve_warnings(sieve)
 
+if(SIEVE_BUILD_TOOL)
+  find_package(Threads REQUIRED)
+  add_executable(sv tool/sv.c tool/glob.c tool/ignore.c tool/platform.c)
+  target_include_directories(sv PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(sv PRIVATE sieve Threads::Threads)
+  sieve_warnings(sv)
+endif()
+
 if(SIEVE_BUILD_TESTS)
   enable_testing()
   add_executable(sieve_tests
@@ -99,6 +107,16 @@ if(SIEVE_BUILD_TESTS)
   sieve_warnings(sieve_fuzz)
   add_test(NAME fuzz_short COMMAND sieve_fuzz 3000 1)
 
+  if(SIEVE_BUILD_TOOL)
+    add_executable(sv_unit tests/test_tool.c tool/glob.c tool/ignore.c tool/platform.c)
+    target_link_libraries(sv_unit PRIVATE Threads::Threads)
+    sieve_warnings(sv_unit)
+    add_test(NAME tool_unit COMMAND sv_unit)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+      add_test(NAME tool_cli COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sv.py $<TARGET_FILE:sv>)
+    endif()
+  endif()
 endif()
 
 if(SIEVE_FUZZER AND SIEVE_HAVE_LIBFUZZER)
