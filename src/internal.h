@@ -376,6 +376,8 @@ size_t sv_prefilter_find(const sv_prefilter *p, const uint8_t *text, size_t at, 
 size_t sv_prefilter_find_exact(const sv_prefilter *p, const uint8_t *text, size_t at, size_t end,
                                size_t *mlen);
 const char *sv_prefilter_kind(const sv_prefilter *p);
+/* Does sv_prefilter_find_exact report real literal occurrences? */
+int sv_prefilter_is_exact(const sv_prefilter *p);
 
 /* Byte search helpers. */
 const uint8_t *sv_memchr(const uint8_t *s, uint8_t c, size_t n);
@@ -401,6 +403,7 @@ struct sieve_regex {
     sv_prefilter *pre;      /* prefix prefilter */
     sv_prefilter *required; /* required literal prefilter (quick reject) */
     int literal_only;       /* pattern is exactly one literal string */
+    int literal_set;        /* every occurrence of a prefix literal is a match */
     uint8_t *literal;
     size_t literal_len;
     int nullable;       /* can match the empty string */
@@ -439,6 +442,9 @@ int sv_iter_step(const sieve_regex *re, sieve_cache *c, int engine, const char *
 
 /* Information for tools and tests. */
 const sv_prefilter *sv_regex_required(const sieve_regex *re);
+/* The prefix prefilter if the regex is just a set of literal strings (every
+ * occurrence is a match), else NULL. */
+const sv_prefilter *sv_regex_literal_set(const sieve_regex *re);
 int sv_regex_has_onepass(const sieve_regex *re);
 
 #endif

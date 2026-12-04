@@ -349,11 +349,24 @@ static int required(const sv_ast *a, sv_litset *out) {
 }
 
 int sv_lit_required(const sv_ast *a, sv_litset *out) {
+    sv_litset suf;
     if (required(a, out)) {
         sv_litset_free(out);
         return -1;
     }
     finish(out);
+    /* Every match ends with a suffix literal, so a suffix set is also a
+     * required set; keep whichever scores better. */
+    if (sv_lit_suffixes(a, &suf)) {
+        sv_litset_free(out);
+        return -1;
+    }
+    if (score(&suf) > score(out)) {
+        sv_litset_free(out);
+        *out = suf;
+    } else {
+        sv_litset_free(&suf);
+    }
     out->exact = 0;
     return 0;
 }

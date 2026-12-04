@@ -54,6 +54,8 @@ static int setup_literals(sieve_regex *re) {
             re->literal_only = 1;
         }
         re->pre = sv_prefilter_new(&pre);
+        re->literal_set =
+            re->pre && pre.exact && !has_groups_or_looks(re->ast) && sv_prefilter_is_exact(re->pre);
     }
     sv_litset_free(&pre);
     if (sv_lit_required(re->ast, &req))
@@ -66,6 +68,10 @@ static int setup_literals(sieve_regex *re) {
 
 const sv_prefilter *sv_regex_required(const sieve_regex *re) {
     return re->required ? re->required : re->pre;
+}
+
+const sv_prefilter *sv_regex_literal_set(const sieve_regex *re) {
+    return re->literal_set ? re->pre : NULL;
 }
 
 sieve_regex *sieve_compile(const char *pattern, size_t len, unsigned flags, sieve_error *err) {

@@ -34,6 +34,7 @@ typedef struct {
 static options opt;
 static sieve_regex *g_re;
 static const sv_prefilter *g_required;
+static const sv_prefilter *g_litset;
 
 static plat_mutex *g_lock;
 static int g_matched, g_errors;
@@ -359,6 +360,25 @@ static int find_match_line(scan *S, size_t from, size_t *ls, size_t *le) {
     while (from < S->len) {
         size_t cand, s, e;
         sieve_span m;
+        if (g_litset) {
+            /* The regex is a set of literals: an occurrence is a match, as
+             * long as it does not run past the end of its line. */
+            size_t mlen;
+            cand = sv_prefilter_find_exact(g_litset, (const uint8_t *)S->buf, from, S->len, &mlen);
+            if (cand == SIZE_MAX)
+                return 0;
+            s = line_start(S, cand);
+            if (s < from)
+                s = from;
+            e = line_end(S, cand);
+            if (cand + mlen <= e || search_range(S, s, e, &m)) {
+                *ls = s;
+                *le = e;
+                return 1;
+            }
+            from = e + 1;
+            continue;
+        }
         if (g_required) {
             cand = sv_prefilter_find(g_required, (const uint8_t *)S->buf, from, S->len);
             if (cand == SIZE_MAX)
@@ -908,6 +928,7 @@ int main(int argc, char **argv) {
     if (!opt.list_files) {
         compile_pattern();
         g_required = sv_regex_required(g_re);
+        g_litset = sv_regex_literal_set(g_re);
         g_main_cache = sieve_cache_new(g_re);
         if (!g_main_cache)
             die("out of memory");

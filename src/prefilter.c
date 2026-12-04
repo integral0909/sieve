@@ -215,6 +215,13 @@ static ac_t *ac_build(const sv_litset *s) {
             }
         }
     }
+    /* Encode transitions as row offsets; a negative value marks a state
+     * where some literal ends. */
+    for (i = 0; i < (size_t)ns * c; i++) {
+        int32_t tg = a->trans[i];
+        int32_t enc = tg * (int32_t)c;
+        a->trans[i] = a->out[tg] ? -enc - 1 : enc;
+    }
     free(fail);
     free(queue);
     return a;
@@ -318,7 +325,13 @@ sv_prefilter *sv_prefilter_new(const sv_litset *s) {
     }
     p->kind = PF_AC;
     if (nfirst <= 3) {
+        /* Skip ahead with a byte scan only if the first bytes are rare
+         * enough for the scan to pay off. */
+        int rare = 1;
         for (i = 0; i < 256; i++)
+            if (firsts[i] && byte_rank((uint8_t)i) > 150)
+                rare = 0;
+        for (i = 0; i < 256 && rare; i++)
             if (firsts[i])
                 p->first[p->nfirst++] = (uint8_t)i;
     }
@@ -340,21 +353,25 @@ static const uint8_t *find_first(const sv_prefilter *p, const uint8_t *s, size_t
  * SIZE_MAX; *len receives the longest literal that ends there. */
 static size_t ac_find(const sv_prefilter *p, const uint8_t *t, size_t at, size_t end, size_t *len) {
     const ac_t *a = p->ac;
-    uint32_t st = 0;
+    const int32_t *trans = a->trans;
+    const uint8_t *cls = a->classes;
+    int32_t off = 0;
     size_t i = at;
     while (i < end) {
-        if (st == 0 && p->nfirst > 0) {
+        int32_t v;
+        if (off == 0 && p->nfirst > 0) {
             const uint8_t *q = find_first(p, t + i, end - i);
             if (!q)
                 return SIZE_MAX;
             i = (size_t)(q - t);
         }
-        st = (uint32_t)a->trans[(size_t)st * a->nclasses + a->classes[t[i]]];
+        v = trans[off + cls[t[i]]];
         i++;
-        if (a->out[st]) {
-            *len = a->outlen[st];
+        if (v < 0) {
+            *len = a->outlen[(uint32_t)(-v - 1) / a->nclasses];
             return i;
         }
+        off = v;
     }
     return SIZE_MAX;
 }
@@ -386,6 +403,10 @@ size_t sv_prefilter_find(const sv_prefilter *p, const uint8_t *t, size_t at, siz
     }
     }
     return q ? (size_t)(q - t) : SIZE_MAX;
+}
+
+int sv_prefilter_is_exact(const sv_prefilter *p) {
+    return p->kind == PF_MEMMEM || p->kind == PF_AC || p->maxlen == 1;
 }
 
 size_t sv_prefilter_find_exact(const sv_prefilter *p, const uint8_t *t, size_t at, size_t end,
